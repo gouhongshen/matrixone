@@ -170,8 +170,9 @@ func TestIssue29208ExplicitTenantCopyAlters(t *testing.T) {
 			t.Cleanup(func() { db.Close() })
 			execSQLRequire(t, ctx, db, "create database migration")
 			execSQLRequire(t, ctx, db,
-				"create table migration.outbox (id int primary key, status int, attempts int, index idx_status(status))")
-			execSQLRequire(t, ctx, db, "insert into migration.outbox values (1, 7, 3)")
+				"create table migration.outbox (id int primary key, status int, attempts int, code int, "+
+					"index idx_status(status, code), unique key uk_code(code, status))")
+			execSQLRequire(t, ctx, db, "insert into migration.outbox values (1, 7, 3, 101), (2, 7, 3, 102)")
 			return db
 		}
 
@@ -199,6 +200,7 @@ func TestIssue29208ExplicitTenantCopyAlters(t *testing.T) {
 		defer worker.Rollback()
 		for _, query := range []string{
 			"update migration.outbox set status = 8 where id = 1",
+			"delete from migration.outbox where id = 2",
 			"alter table migration.outbox add column work_id int default 12",
 			"alter table migration.outbox drop column attempts",
 		} {
@@ -222,6 +224,18 @@ func TestIssue29208ExplicitTenantCopyAlters(t *testing.T) {
 			fmt.Sprintf("select status, attempts from migration.outbox {MO_TS = %d} where id = 1", snapTS)).Scan(&status, &attempts))
 		require.Equal(t, 7, status)
 		require.Equal(t, 3, attempts)
+
+		// Both old keys must disappear when COPY clones the unchanged indexes.
+		// A base-table lookup alone cannot detect stale covering index entries.
+		var id int
+		for _, code := range []int{101, 102} {
+			err := conn.QueryRowContext(ctx,
+				"select id from migration.outbox force index(idx_status) where status = 7 and code = ?", code).Scan(&id)
+			require.ErrorIs(t, err, sql.ErrNoRows, "stale index entry for code %d", code)
+		}
+		_, err = conn.ExecContext(ctx,
+			"insert into migration.outbox (id, status, code) values (3, 7, 101), (4, 7, 102)")
+		require.NoError(t, err, "the replaced and deleted unique keys must be reusable")
 
 		t.Run("live_logical_branch", func(t *testing.T) {
 			execSQLRequire(t, ctx, first, "data branch create table migration.outbox_branch from migration.outbox")
